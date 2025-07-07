@@ -1,0 +1,114 @@
+#include <algorithm>
+#include <chrono>
+#include <iostream>
+#include <vector>
+
+#include <bang.h>
+#include <cnrt.h>
+
+// This size fits the MLU's NRAM and WRAM size.
+constexpr int M_TILE = 128, N_TILE = 256, K_TILE = 256;
+// Matrix multiplication on MLU.
+// a: (M, K), b: (N, K), out: (M, N).
+__mlu_global__ void matmul_mlu(float *out, const half *a, const half *b, int M, int N, int K) {
+  // Each task computes a sub-matrix of dst, i.e., (M_TILE, K) * (K, N_TILE) -> (M_TILE, N_TILE).
+  const int r = taskIdY * M_TILE, c = taskIdX * N_TILE;
+  float *dst = out + r * N + c;
+  // Accumulator for the result.
+  __nram__ float nram_acc[M_TILE * N_TILE];
+  __bang_write_zero(nram_acc, M_TILE * N_TILE);
+  // Loop over the K dimension in tiles of size K_TILE.
+  for (int i = 0; i < K; i += K_TILE) {
+    const half *src = a + r * K + i, *weight = b + c * K + i;
+    __wram__ half wram_weight[N_TILE * K_TILE];
+    __nram__ half nram_weight[N_TILE * K_TILE], nram_tmp[N_TILE * K_TILE], nram_src[M_TILE * K_TILE];
+    __nram__ float nram_dst[M_TILE * N_TILE];
+    // Load the input and weight to NRAM using 2D memcpy.
+    __memcpy(nram_weight, weight, K_TILE * sizeof(half), GDRAM2NRAM,
+        /*dst_stride*/ K_TILE * sizeof(half), /*src_stride*/ K * sizeof(half), N_TILE - 1);
+    __memcpy(nram_src, src, K_TILE * sizeof(half), GDRAM2NRAM,
+        /*dst_stride*/ K_TILE * sizeof(half), /*src_stride*/ K * sizeof(half), M_TILE - 1);
+    // Preprocess the weight matrix to fit the MLU's WRAM alignment.
+    __bang_reshape_filter(nram_tmp, nram_weight, N_TILE, 1, 1, K_TILE);
+    __memcpy(wram_weight, nram_tmp, N_TILE * K_TILE * sizeof(half), NRAM2WRAM);
+
+    // Perform the matrix multiplication.
+    __bang_matmul(nram_dst, nram_src, wram_weight, M_TILE, K_TILE, N_TILE);
+    // Accumulate the result in nram_acc.
+    __bang_add(nram_acc, nram_dst, nram_acc, M_TILE * N_TILE);
+  }
+  // Write the result back to dst using 2D memcpy.
+  __memcpy(dst, nram_acc, N_TILE * sizeof(float), NRAM2GDRAM,
+      /*dst_stride*/ N * sizeof(float), /*src_stride*/ N_TILE * sizeof(float), M_TILE - 1);
+}
+
+// CPU implementation of matrix multiplication for verification.
+void matmul(float *out, const half *a, const half *b, int M, int N, int K) {
+  for (int i = 0; i < M; ++i) {
+    for (int j = 0; j < N; ++j) {
+      float tmp = 0;
+      for (int k = 0; k < K; ++k) {
+        tmp += a[i * K + k] * b[j * K + k];
+      }
+      out[i * N + j] = tmp;
+    }
+  }
+}
+
+int main() {
+  constexpr unsigned M = 1024, N = 1024, K = 1024;
+  std::vector<half> src0(M * K), src1(N * K);
+  std::vector<float> dst(M * N), dst_ref(M * N);
+
+  std::generate(src0.begin(), src0.end(), []() {
+    return rand() / float(RAND_MAX);
+  });
+  std::generate(src1.begin(), src1.end(), []() {
+    return rand() / float(RAND_MAX);
+  });
+
+  // Compute the MLU result
+  half *src0_d, *src1_d;
+  float *dst_d;
+  cnrtMalloc((void **)&src0_d, src0.size() * sizeof(half));
+  cnrtMalloc((void **)&src1_d, src1.size() * sizeof(half));
+  cnrtMalloc((void **)&dst_d, dst.size() * sizeof(float));
+  cnrtMemcpy(src0_d, src0.data(), src0.size() * sizeof(half), cnrtMemcpyHostToDev);
+  cnrtMemcpy(src1_d, src1.data(), src1.size() * sizeof(half), cnrtMemcpyHostToDev);
+  cnrtDim3_t dim = {(N + N_TILE - 1) / N_TILE, (M + M_TILE - 1) / M_TILE, 1};
+  cnrtFunctionType_t func_type = cnrtFuncTypeBlock;
+  matmul_mlu<<<dim, func_type, nullptr>>>(dst_d, src0_d, src1_d, M, N, K);
+  cnrtQueueSync(nullptr);
+  cnrtMemcpy(dst.data(), dst_d, dst.size() * sizeof(float), cnrtMemcpyDevToHost);
+
+  // Verify the MLU result
+  matmul(dst_ref.data(), src0.data(), src1.data(), M, N, K);
+  std::vector<float> diff(dst.size());
+  std::transform(dst.begin(), dst.end(), dst_ref.begin(), diff.begin(),
+                 [](float a, float b) { return std::abs(a - b); });
+  float max_diff = *std::max_element(diff.begin(), diff.end());
+  std::cout << "Max diff: " << max_diff << std::endl;
+  if (max_diff < 5e-2) {
+    std::cout << "Test passed." << std::endl;
+  } else {
+    std::cout << "Test failed!" << std::endl;
+    return -1;
+  }
+
+  int warmup = 10, repeat = 100;
+  for (int i = 0; i < warmup; ++i) {
+    matmul_mlu<<<dim, func_type, nullptr>>>(dst_d, src0_d, src1_d, M, N, K);
+  }
+  cnrtQueueSync(nullptr);
+  auto start = std::chrono::high_resolution_clock::now();
+  for (int i = 0; i < repeat; ++i) {
+    matmul_mlu<<<dim, func_type, nullptr>>>(dst_d, src0_d, src1_d, M, N, K);
+  }
+  cnrtQueueSync(nullptr);
+  auto end = std::chrono::high_resolution_clock::now();
+  std::chrono::duration<double, std::milli> elapsed = end - start;
+  std::cout << "Average time: " << elapsed.count() / repeat << " ms"  << std::endl;
+  std::cout << "Throughput: " << 2.0 * M * N * K / (elapsed.count() / repeat) / 1e9 << " TFLOPS" << std::endl;
+
+  return 0;
+}
