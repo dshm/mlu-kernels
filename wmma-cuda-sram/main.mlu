@@ -1,0 +1,338 @@
+// From HeCBench/src/wmma-cuda
+#include <chrono>
+#include <cmath>
+#include <iostream>
+#include <limits> // std::numeric_limits
+#include <string>
+#include <vector>
+#include <bang.h>
+#include <cnrt.h>
+
+typedef half fp16;
+typedef float fp32;
+
+#include "reference.h"
+
+// Matrix data initialization
+template <typename DataT>
+__mlu_host__ static inline void fill(DataT *mat, uint32_t m, uint32_t n)
+{
+  srand(m * n);
+  auto ld = n;
+  for (uint32_t i = 0; i < m; ++i)
+  {
+    for (uint32_t j = 0; j < n; ++j)
+    {
+      // Ascending order for each neighboring element.
+      // Alternate sign for even / odd
+      auto value = (i * n + j) % 13;
+      mat[i * ld + j] =
+          (value % 3) ? -static_cast<DataT>(value) : static_cast<DataT>(value);
+    }
+  }
+}
+
+// : 16 x 16
+const int WMMA_M = 16;
+const int WMMA_N = 16;
+
+// : multiples of 16.
+const int WMMA_K = 16;
+
+// Thread block
+// : T_BLOCK_X must be multiple of WAVE_SIZE.
+// Note: Each wave will compute one BLOCK_M x BLOCK_N output block
+// Note: A workgroup will compute T_BLOCK_X / WAVE_SIZE x T_BLOCK_Y output blocks
+const int NUM_WAVES_X = 4;
+const int NUM_WAVES_Y = 4;
+
+// Minimum gemm size for MLU.
+const int GEMM_M = 16, GEMM_N = 64, GEMM_K = 32;
+
+// The following device kernel is a naive implementation
+// of blocked GEMM. Each wave will compute one BLOCK_M x BLOCK_N
+// output block of the M x N x K GEMM, generalized as:
+// D = alpha * (A x B) + beta * C
+//
+// In this example, we assume:
+// : A is in row-major format     (M x K)
+// : B is in col-major format     (K x N)
+// : C, D are in row-major format (M x N)
+// : Multiplication is NOT in-place, output is written to D matrix
+// : No LDS required
+//
+// Note: demonstrate API usage in context of wave-level GEMM computation, and is not optimized.
+const int SRAM_K=1024;
+const int CORE_DIM_=4;
+
+__mlu_global__ void gemm_sram(const uint32_t m, const uint32_t n, const uint32_t k,
+                             fp16 const *a, fp16 const *b, fp32 const *c, fp32 *d,
+                             const uint32_t lda, const uint32_t ldb,
+                             const uint32_t ldc, const uint32_t ldd,
+                             const fp32 alpha, const fp32 beta)
+{
+  for (uint32_t warp_y = 0; warp_y < NUM_WAVES_Y; ++warp_y)
+  {
+    for (uint32_t warp_x = 0; warp_x < NUM_WAVES_X; ++warp_x)
+    {
+      // Create frags
+      __nram__ fp16 fragA[GEMM_M * GEMM_K];   // 16x32
+      __wram__ fp16 fragB[GEMM_N * GEMM_K];   // 64x32
+      __nram__ fp32 fragC[GEMM_M * GEMM_N];   // 16x64
+      __nram__ fp32 fragAcc[GEMM_M * GEMM_N]; // 16x64
+
+      __mlu_shared__ fp16 A_tile_shared[WMMA_M*SRAM_K*CORE_DIM_];//16*1024*4
+      __mlu_shared__ fp16 B_tile_shared[SRAM_K*WMMA_N*CORE_DIM_];//16*1024*4
+      __ldram__ fp16 A_tile_ldram[WMMA_M*SRAM_K*CORE_DIM_];//16*1024*4
+      __ldram__ fp16 B_tile_ldram[SRAM_K*WMMA_N*CORE_DIM_];//16*1024*4
+
+      __bang_write_zero(fragAcc, GEMM_M * GEMM_N);
+
+      // Tile using a 2D grid
+      auto majorWarp = taskIdX * NUM_WAVES_X + warp_x;
+      auto minorWarp = taskIdY * NUM_WAVES_Y + warp_y;
+
+      // Target C block
+      auto cRow = majorWarp * WMMA_M;
+      auto cCol = minorWarp * WMMA_N; // 这里只是为了确定目标块在C中的范围
+      
+                 
+      // Bounds check
+      if (cRow < m && cCol < n)
+      {
+        for (int i = 0; i < k; i += WMMA_K)
+        {
+          if (i%SRAM_K==0)
+          {
+            // 这时需要更新SRAM中的内容，用于后面的计算
+            // if((k-i)>=SRAM_K)//剩下的列数还够SRAM_K，即可以填满SRAM空间
+            // else//剩下的列数不够SRAM_K,无法填满SRAM空间，最后有空的列（对A矩阵）或行（对B矩阵）
+            //从GDRAM往LDRAM中拷贝
+            //(k-i)>=SRAM时第一次拷贝是满的，即A_tile_ldram中是满的，没有多余元素
+            //(k-i)<SRAM时，A_tile_ldram中每一行都会有最后几个元素位置是空的，每一行只拷贝k*sizeof(fp16)即可
+            //从LDRAM往SRAM中拷贝
+            //(k-i)>=SRAM时第一次拷贝是满的，即B_tile_ldram中是满的，没有多余元素
+            //即使(k-i)<SRAM_K,LDRAM中数据排布也是一行一行的，无效数据在行末，可以直接拷贝
+            int copy_length_=((k-i)>=SRAM_K)?SRAM_K:k;
+            __memcpy(A_tile_ldram+coreId*WMMA_M*SRAM_K,a+cRow*lda+i,copy_length_*sizeof(fp16),GDRAM2LDRAM,
+            /*dst_stride*/SRAM_K*sizeof(fp16),/*src_stride*/ lda * sizeof(fp16), WMMA_M - 1);
+            
+            __memcpy(A_tile_shared+coreId*WMMA_M*SRAM_K,A_tile_ldram+coreId*WMMA_M*SRAM_K, 
+              WMMA_M*SRAM_K*sizeof(fp16),LDRAM2SRAM);
+    
+            __memcpy(B_tile_ldram+coreId*SRAM_K*WMMA_N,b+cCol*ldb+i,copy_length_*sizeof(fp16),GDRAM2LDRAM,
+            /*dst_stride*/SRAM_K*sizeof(fp16),/*src_stride*/ ldb * sizeof(fp16), WMMA_N - 1);
+
+            __memcpy(B_tile_shared+coreId*SRAM_K*WMMA_N,B_tile_ldram+coreId*SRAM_K*WMMA_N, 
+              SRAM_K*WMMA_N*sizeof(fp16),LDRAM2SRAM);
+          }
+          
+          int tmp_j=i%SRAM_K;
+
+          // Load the inputs
+          __bang_write_zero(fragA, GEMM_M * GEMM_K);
+          // 实际拷贝的有效数据还真是16x16的，按照的是cuda wmma的尺寸
+          
+          __memcpy(fragA, A_tile_shared+coreId*WMMA_M*SRAM_K + tmp_j, WMMA_K * sizeof(fp16), SRAM2NRAM,
+                   /*dst_stride*/ GEMM_K * sizeof(fp16), /*src_stride*/ SRAM_K * sizeof(fp16), WMMA_M - 1);
+
+          __nram__ fp16 fragB_tmp1[GEMM_N * GEMM_K], fragB_tmp2[GEMM_N * GEMM_K];
+          // 这里创建nram上的缓存区域是针对寒武纪的尺寸去的，但后面填充0后拷贝数据都是按照cuda-wmma的尺寸拷贝的，剩下的都是0
+          __bang_write_zero(fragB_tmp1, GEMM_N * GEMM_K); 
+                    
+          __memcpy(fragB_tmp1, B_tile_shared+coreId*SRAM_K*WMMA_N + tmp_j, WMMA_K * sizeof(fp16), SRAM2NRAM,
+                   /*dst_stride*/ GEMM_K * sizeof(fp16), /*src_stride*/ SRAM_K * sizeof(fp16), WMMA_N - 1);
+                  
+          __bang_reshape_filter(fragB_tmp2, fragB_tmp1, GEMM_N, 1, 1, GEMM_K);
+          __memcpy(fragB, fragB_tmp2, GEMM_N * GEMM_K * sizeof(fp16), NRAM2WRAM);
+
+          // Matrix multiply - accumulate using MFMA units
+          // 虽然申请的空间是按照寒武纪的尺寸申请的16-64-32MNK的，但是先都填充成0，然后只取16x16的部分进行实际的矩阵乘
+          __nram__ fp32 fragAcc_tmp[GEMM_M * GEMM_N];
+          __bang_matmul(fragAcc_tmp, fragA, fragB, GEMM_M, GEMM_K, GEMM_N);
+          // Accumulate the result in nram_acc.
+          __bang_add(fragAcc, fragAcc_tmp, fragAcc, GEMM_M * GEMM_N);
+        }
+
+        // Fetch C matrix
+        __bang_write_zero(fragC, GEMM_M * GEMM_N);
+        __memcpy(fragC, c + (cRow * ldc + cCol), WMMA_N * sizeof(fp32), GDRAM2NRAM,
+                 /*dst_stride*/ GEMM_N * sizeof(fp32), /*src_stride*/ ldc * sizeof(fp32), WMMA_M - 1);
+
+        // D = alpha * A x B + beta * C
+        __bang_mul_scalar(fragAcc, fragAcc, alpha, GEMM_M * GEMM_N);
+        __bang_mul_scalar(fragC, fragC, beta, GEMM_M * GEMM_N);
+        __bang_add(fragAcc, fragAcc, fragC, GEMM_M * GEMM_N);
+
+        // Store to D
+        __memcpy(d + (cRow * ldd + cCol), fragAcc, WMMA_N * sizeof(fp32), NRAM2GDRAM,
+                 /*dst_stride*/ ldd * sizeof(fp32), /*src_stride*/ GEMM_N * sizeof(fp32), WMMA_M - 1);
+      }
+    }
+  }
+}
+
+// 在上面的矩阵乘kernel中，相当于每个task都需要处理NUM_WVAE_X * NUM_WAVE_Y部分的矩阵乘，每个部分是16x16
+// 然后在寒武纪芯片上开辟的存储空间按照GEMM_MNK来开辟，然后全部置为0.实际计算时只用上述空间中的cuda-wmma的
+// 尺寸，即从上述空间中取16x16的部分用于进行实际的矩阵乘运算。所以memcpy每次拷贝的部分也都是按照WMMA的尺寸去
+// 拷贝的。
+
+__mlu_host__ void gemm_wmma(uint32_t m, uint32_t n, uint32_t k, fp32 alpha,
+                            fp32 beta, int repeat, int verify)
+{
+  // Bounds check
+  if ((m < (WMMA_M * NUM_WAVES_X) || n < (WMMA_N * NUM_WAVES_Y) ||
+       k < WMMA_K) ||
+      (m % WMMA_M || n % WMMA_N || k % WMMA_K))
+  {
+    std::cout << "Unsupported size!\n";
+    return;
+  }
+
+  int lda = k; // row major
+  int ldb = k; // col major
+  int ldc = n; // row major
+  int ldd = ldc;
+
+  std::cout << "Initializing host data..." << std::endl;
+
+  // Initialize input matrices
+  std::vector<fp16> matrixA(m * k);
+  std::vector<fp16> matrixB(n * k);
+  std::vector<fp32> matrixC(m * n);
+
+  // Fill outputs with NaN to catch contamination
+  std::vector<fp32> matrixD(
+      m * n, std::numeric_limits<fp32>::signaling_NaN());
+
+  fill(matrixA.data(), m, k);
+  fill(matrixB.data(), k, n);
+  fill(matrixC.data(), m, n);
+
+  std::cout << "Initializing device data..." << std::endl;
+
+  // Allocate and copy device memory
+  fp16 *d_a, *d_b;
+  fp32 *d_c, *d_d;
+
+  const size_t bytesA = matrixA.size() * sizeof(fp16);
+  const size_t bytesB = matrixB.size() * sizeof(fp16);
+  const size_t bytesC = matrixC.size() * sizeof(fp32);
+  const size_t bytesD = matrixD.size() * sizeof(fp32);
+
+  CNRT_CHECK(cnrtMalloc((void **)&d_a, bytesA));
+  CNRT_CHECK(cnrtMalloc((void **)&d_b, bytesB));
+  CNRT_CHECK(cnrtMalloc((void **)&d_c, bytesC));
+  CNRT_CHECK(cnrtMalloc((void **)&d_d, bytesD));
+
+  CNRT_CHECK(cnrtMemcpy(d_a, matrixA.data(), bytesA, cnrtMemcpyHostToDev));
+  CNRT_CHECK(cnrtMemcpy(d_b, matrixB.data(), bytesB, cnrtMemcpyHostToDev));
+  CNRT_CHECK(cnrtMemcpy(d_c, matrixC.data(), bytesC, cnrtMemcpyHostToDev));
+  CNRT_CHECK(cnrtMemcpy(d_d, matrixD.data(), bytesD, cnrtMemcpyHostToDev));
+
+  // 这里是向上取整，对WMMA_M * NUM_WAVES_X向上取整
+  auto dim = cnrtDim3_t{(m + WMMA_M * NUM_WAVES_X - 1) / (WMMA_M * NUM_WAVES_X),
+                        (n + WMMA_N * NUM_WAVES_Y - 1) / (WMMA_N * NUM_WAVES_Y), 1};
+
+  cnrtFunctionType_t func_type = cnrtFuncTypeBlock;
+
+  std::cout << "Launching GEMM kernel..." << std::endl;
+
+  double elapsedTimeMs;
+
+  std::chrono::time_point<std::chrono::steady_clock> start, end;
+
+  for (int32_t w = 0; w <= repeat; w++)
+  {
+    if (w == 1)
+    {
+      cnrtSyncDevice();
+      start = std::chrono::steady_clock::now();
+    }
+
+    gemm_sram<<<dim, func_type, nullptr>>>(m, n, k, d_a, d_b, d_c, d_d, lda, ldb,
+                                      ldc, ldd, alpha, beta);
+
+    if (w == repeat)
+    {
+      cnrtSyncDevice(); // throughput
+      end = std::chrono::steady_clock::now();
+      auto time =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(end - start)
+              .count();
+      elapsedTimeMs = time * 1e-6;
+    }
+  }
+
+  // GEMM flops converge to 2*mnk
+  auto gFlops = 2.0 * static_cast<double>(m) * n * k * 1.0e-9;
+  auto tFlopsPerSec = gFlops * repeat / static_cast<double>(elapsedTimeMs);
+
+  // Echo performance
+  std::cout << "BlkM, BlkN, BlkK, "
+            << "MatM, MatN, MatK, "
+            << "alpha, lda, ldb, "
+            << "beta, ldc, ldd, "
+            << "elapsedMs, Problem Size(GFlops), TFlops/s" << std::endl;
+
+  std::cout << WMMA_M << ", " << WMMA_N << ", " << WMMA_K << ", " << m << ", "
+            << n << ", " << k << ", " << alpha << ", " << lda << ", " << ldb
+            << ", " << beta << ", " << ldc << ", " << ldd << ", "
+            << elapsedTimeMs << ", " << gFlops << ", " << tFlopsPerSec
+            << std::endl;
+
+  if (verify)
+  {
+    std::cout << "Validating result with reference..." << std::endl;
+
+    // Bring kernel result back to host
+    CNRT_CHECK(cnrtMemcpy(matrixD.data(), d_d, bytesD, cnrtMemcpyDevToHost));
+
+    // Setup and run reference computation
+    std::vector<fp32> matrixD_ref(
+        m * n, std::numeric_limits<fp32>::signaling_NaN());
+    gemm_cpu_h(m, n, k, matrixA.data(), matrixB.data(), matrixC.data(),
+               matrixD_ref.data(), lda, ldb, ldc, ldd, alpha, beta);
+
+    compareEqual<fp32>(matrixD.data(), matrixD_ref.data(), m * n);
+  }
+
+  // Release device memory
+  CNRT_CHECK(cnrtFree(d_a));
+  CNRT_CHECK(cnrtFree(d_b));
+  CNRT_CHECK(cnrtFree(d_c));
+  CNRT_CHECK(cnrtFree(d_d));
+
+  std::cout << "Finished!" << std::endl
+            << std::endl
+            << std::endl;
+}
+
+void Usage(std::string program_name)
+{
+  // Utility function to display argument usage
+  std::cout << " Incorrect parameters\n";
+  std::cout << " Usage: ";
+  std::cout << program_name << "<M> <N> <K> <repeat> <verify>\n\n";
+  std::cout
+      << "Dense matrix-matrix multiplication: D = alpha * (A * B) + beta * C\n";
+  std::cout << "A: M * K, B: K * N, C: M * N, D: M * N\n";
+  exit(-1);
+}
+
+int main(int argc, char *argv[])
+{
+  if (argc != 6)
+  {
+    Usage(argv[0]);
+  }
+
+  const uint32_t m = atoi(argv[1]);
+  const uint32_t n = atoi(argv[2]);
+  const uint32_t k = atoi(argv[3]);
+  const int32_t repeat = atoi(argv[4]);
+  const int32_t verify = atoi(argv[5]);
+  gemm_wmma(m, n, k, 0.5f, 2.0f, repeat, verify);
+
+  return 0;
+}
